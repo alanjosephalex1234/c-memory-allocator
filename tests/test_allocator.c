@@ -4,6 +4,54 @@
 #include <stddef.h>
 #include <stdalign.h>
 #include <stdint.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef void (*trap_case)(void);
+
+static void expect_abort(trap_case action)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+
+    if (child == 0) {
+        action();
+        _exit(0);
+    }
+
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status));
+    assert(WTERMSIG(status) == SIGABRT);
+}
+
+static void double_free_case(void)
+{
+    void *ptr = my_malloc(8);
+    if (ptr == NULL) {
+        return;
+    }
+
+    my_free(ptr);
+    my_free(ptr);
+}
+
+static void interior_pointer_case(void)
+{
+    unsigned char *ptr = my_malloc(8);
+    if (ptr == NULL) {
+        return;
+    }
+
+    my_free(ptr + 1);
+}
+
+static void foreign_pointer_case(void)
+{
+    int local_value = 0;
+    my_free(&local_value);
+}
 
 int main(void)
 {
@@ -165,6 +213,10 @@ int main(void)
     for (size_t i = 0; i < 256; i++) {
         my_free(ptrs[i]);
     }
+
+    expect_abort(double_free_case);
+    expect_abort(interior_pointer_case);
+    expect_abort(foreign_pointer_case);
 
     assert(my_heap_check());
     my_destroy();
