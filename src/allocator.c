@@ -4,6 +4,8 @@
 #include <unistd.h>
 #include <stdalign.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define DEFAULT_REGION_SIZE (64U * 1024U)
 
@@ -171,16 +173,16 @@ static void *allocate_from_block(block_header *block, size_t requested_size,
    if(remainder_size >= minimum_free_block_size){
       block -> total_size = needed_block_size;
 
-   block_footer *allocated_footer = (block_footer *)((unsigned char *)block + needed_block_size - footer_span);
-   allocated_footer -> total_size = needed_block_size;
+      block_footer *allocated_footer = (block_footer *)((unsigned char *)block + needed_block_size - footer_span);
+      allocated_footer -> total_size = needed_block_size;
 
-   block_header *remainder_block = (block_header *)((unsigned char *)block + needed_block_size);
-   remainder_block -> total_size = remainder_size;
-   remainder_block -> requested_size = 0;
-   remainder_block -> is_free = true;
+      block_header *remainder_block = (block_header *)((unsigned char *)block + needed_block_size);
+      remainder_block -> total_size = remainder_size;
+      remainder_block -> requested_size = 0;
+      remainder_block -> is_free = true;
 
-   block_footer *remainder_footer = (block_footer *)((unsigned char *)block + original_block_size - footer_span);
-   remainder_footer -> total_size = remainder_size;
+      block_footer *remainder_footer = (block_footer *)((unsigned char *)block + original_block_size - footer_span);
+      remainder_footer -> total_size = remainder_size;
    }
 
    block -> is_free = false;
@@ -256,10 +258,293 @@ void *my_malloc(size_t size){
                               header_span, footer_span);
 }
 
+static void coalesce_next(struct region *current, block_header *block, size_t footer_span){
+   unsigned char *region_start = (unsigned char *)current;
+   size_t block_offset = (size_t)((unsigned char *)block - region_start);
 
-/* region: [region metadata][block][block]...
-   block:  [header][payload][footer] 
-           <----total block size---> 
-           mapping start
-               ↓
-      [ region metadata ][ alignment padding ][ first block ][ next block ... ]*/
+   if(block_offset > current -> byte_count || block -> total_size > current -> byte_count - block_offset){
+      abort();
+   }
+
+   size_t bytes_after_block = current -> byte_count - block_offset - block -> total_size;
+
+   if(bytes_after_block == 0){
+      return;
+   }
+
+   if(bytes_after_block < sizeof(block_header)){
+      abort();
+   }
+
+   block_header *next_block = (block_header *)((unsigned char *)block + block -> total_size);
+
+   if(next_block -> total_size == 0 || next_block -> total_size > bytes_after_block){
+      abort();
+   }
+
+   if(!next_block -> is_free){
+      return;
+   }
+
+   block -> total_size += next_block -> total_size;
+
+   block_footer *footer = (block_footer *)((unsigned char *)block + block -> total_size -footer_span);
+   footer -> total_size = block -> total_size;
+}
+
+static void coalesce_previous(struct region *current, block_header *block, size_t first_offset, size_t footer_span){
+   unsigned char *region_start = (unsigned char *)current;
+   size_t block_offset = (size_t)((unsigned char *)block - region_start);
+
+   if(block_offset == first_offset){
+      return;
+   }
+
+   if(block_offset > current -> byte_count || footer_span > block_offset - first_offset){
+      abort();
+   }
+
+   block_footer *previous_footer = (block_footer *)((unsigned char *)block - footer_span);
+   size_t previous_size = previous_footer -> total_size;
+   size_t bytes_before_block = block_offset - first_offset;
+
+   if(previous_size == 0 || previous_size > bytes_before_block){
+      abort();
+   }
+
+   size_t previous_offset = block_offset - previous_size;
+   block_header *previous_block = (block_header *)(region_start + previous_offset);
+
+   if(previous_block -> total_size != previous_size){
+      abort();
+   }
+
+   if(!previous_block -> is_free){
+      return;
+   }
+
+   if(previous_size > SIZE_MAX - block -> total_size){
+      abort();
+   }
+
+   size_t merged_size = previous_size + block -> total_size;
+   if(merged_size > current -> byte_count - previous_offset){
+      abort();
+   }
+
+   previous_block -> total_size = merged_size;
+
+   block_footer *footer = (block_footer *)(region_start + previous_offset + merged_size - footer_span);
+   footer -> total_size = merged_size;
+}
+
+static block_header *find_block(void *ptr, struct region **owner_out){
+   uintptr_t candidate = (uintptr_t)ptr;
+   size_t header_span;
+   size_t first_offset;
+
+   if(ptr == NULL || !block_header_span(&header_span) || !first_block_offset(&first_offset)){
+      abort();
+   }
+
+   for(struct region *current = regions; current != NULL; current = current -> next_region){
+      uintptr_t region_start = (uintptr_t)current;
+
+      if(candidate < region_start){
+         continue;
+      }
+
+      uintptr_t distance = candidate - region_start;
+      if(distance >= (uintptr_t)current -> byte_count){
+         continue;
+      }
+
+      size_t candidate_offset = (size_t)distance;
+      size_t offset = first_offset;
+
+      while(offset < current -> byte_count){
+         if(sizeof(block_header) > current -> byte_count - offset){
+            abort();
+         }
+
+         block_header *block = (block_header *)((unsigned char *)current + offset);
+
+         if(block -> total_size == 0 || block -> total_size > current -> byte_count - offset){
+            abort();
+         }
+
+         if(candidate_offset == offset + header_span){
+            if(owner_out != NULL){
+               *owner_out = current;
+            }
+            return block;
+         }
+
+         offset += block->total_size;
+      }
+   }
+   abort();
+}
+
+
+void my_free(void *ptr){
+   if(ptr == NULL){
+      return;
+   }
+
+   struct region *owner = NULL;
+   block_header *block = find_block(ptr, &owner);
+
+   if(!block -> is_free){
+      size_t first_offset;
+      size_t footer_span;
+
+      if(!first_block_offset(&first_offset) || !block_footer_span(&footer_span)){
+         abort();
+      }
+
+      block -> is_free = true;
+      block -> requested_size = 0;
+
+      coalesce_next(owner, block, footer_span);
+      coalesce_previous(owner, block, first_offset, footer_span);
+      return;
+   }
+   abort();
+}
+
+void *my_calloc(size_t nmemb, size_t size){
+   if(nmemb != 0 && size > SIZE_MAX / nmemb){
+      return NULL;
+   }
+
+   size_t total_size = nmemb * size;
+   void *ptr = my_malloc(total_size);
+
+   if(ptr != NULL){
+      memset(ptr, 0, total_size);
+   }
+
+   return ptr;
+}
+
+void *my_realloc(void *ptr, size_t size){
+   if(ptr == NULL){
+      return my_malloc(size);
+   }
+
+   if(size == 0){
+      my_free(ptr);
+      return NULL;
+   }
+
+   block_header *old_block = find_block(ptr, NULL);
+   if(old_block -> is_free){
+      abort();
+   }
+
+   size_t old_size = old_block -> requested_size;
+   if(size == old_size){
+      return ptr;
+   }
+
+   void *new_ptr = my_malloc(size);
+   if(new_ptr == NULL){
+      return NULL;
+   }
+
+   size_t copy_size = (old_size < size) ? old_size : size;
+   memcpy(new_ptr, ptr, copy_size);
+   my_free(ptr);
+
+   return new_ptr;
+}
+
+void my_destroy(void){
+   while(regions != NULL){
+      struct region *current = regions;
+      struct region *next_region = current -> next_region;
+      size_t byte_count = current -> byte_count;
+
+      regions = next_region;
+
+      if(munmap(current, byte_count) != 0){
+         abort();
+      }
+   }
+}
+
+int my_heap_check(void){
+   size_t first_offset;
+   size_t header_span;
+   size_t footer_span;
+
+   if(!first_block_offset(&first_offset) || !block_header_span(&header_span) || !block_footer_span(&footer_span)){
+      return 0;
+   }
+
+   for(struct region *current = regions; current != NULL; current = current -> next_region){
+      if(current -> byte_count < first_offset){
+         return 0;
+      }
+
+      if(current -> first_block != (block_header *)((unsigned char *)current + first_offset)){
+         return 0;
+      }
+
+      size_t offset = first_offset;
+      bool previous_block_free = false;
+
+      while(offset < current -> byte_count){
+         size_t remaining = current -> byte_count - offset;
+
+         if(sizeof(block_header) > remaining){
+            return 0;
+         }
+
+         block_header *block = (block_header *)((unsigned char *)current + offset);
+
+         if(block -> total_size == 0 || block -> total_size > remaining){
+            return 0;
+         }
+
+         if(block -> total_size < header_span || block -> total_size - header_span < footer_span){
+            return 0;
+         }
+
+         block_footer *footer = (block_footer *)((unsigned char *)block + block -> total_size - footer_span);
+
+         if(footer -> total_size != block -> total_size){
+            return 0;
+         }
+
+         if(previous_block_free && block -> is_free){
+            return 0;
+         }
+
+         size_t alignment = alignof(max_align_t);
+
+         if(block -> total_size % alignment != 0 || (uintptr_t)((unsigned char *)block + header_span) % alignment != 0){
+            return 0;
+         }
+
+         size_t payload_capacity = block -> total_size - header_span - footer_span;
+
+         if(block -> is_free){
+            if(block -> requested_size != 0){
+               return 0;
+            }
+         }
+         else if(block -> requested_size == 0 || block -> requested_size > payload_capacity){
+            return 0;
+         }
+         
+         
+         previous_block_free = block -> is_free;
+         offset += block -> total_size;
+      }
+   }
+   
+   
+   return 1;
+}
