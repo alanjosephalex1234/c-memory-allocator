@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <stdio.h>
 
 typedef void (*trap_case)(void);
 
@@ -269,6 +270,8 @@ int main(void)
 
     assert(my_active_region_count() == 0);
     assert(my_active_mapped_bytes() == 0);
+
+    puts("allocator tests passed");
 
     return 0;
 }
