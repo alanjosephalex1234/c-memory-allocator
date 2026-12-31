@@ -8,15 +8,19 @@
 #include <string.h>
 
 #define DEFAULT_REGION_SIZE (64U * 1024U)
+#define HEADER_MAGIC UINT64_C(0xA110CA7E5AFE1234)
+#define FOOTER_MAGIC UINT64_C(0xF007E2B10C123456)
 
 typedef struct{
    size_t total_size;
+   uint64_t magic;
    size_t requested_size;
    bool is_free;
 }block_header;
 
 typedef struct{
    size_t total_size;
+   uint64_t magic;
 }block_footer;
 
 struct region{
@@ -141,6 +145,7 @@ static struct region *map_region(size_t requested_payload){
    size_t free_block_size = mapping_size - first_offset;
 
    new_region -> first_block -> total_size = free_block_size;
+   new_region->first_block->magic = HEADER_MAGIC;
    new_region -> first_block -> requested_size = 0;
    new_region -> first_block -> is_free = true;
 
@@ -154,6 +159,7 @@ static struct region *map_region(size_t requested_payload){
    block_footer *footer= (block_footer *)((unsigned char *)new_region -> first_block + free_block_size - footer_span);
 
    footer -> total_size = free_block_size;
+   footer->magic = FOOTER_MAGIC;
 
    new_region -> next_region = regions;
    regions = new_region;
@@ -172,18 +178,23 @@ static void *allocate_from_block(block_header *block, size_t requested_size,
 
    if(remainder_size >= minimum_free_block_size){
       block -> total_size = needed_block_size;
+      block -> magic = HEADER_MAGIC;
 
       block_footer *allocated_footer = (block_footer *)((unsigned char *)block + needed_block_size - footer_span);
       allocated_footer -> total_size = needed_block_size;
+      allocated_footer -> magic = FOOTER_MAGIC;
 
       block_header *remainder_block = (block_header *)((unsigned char *)block + needed_block_size);
       remainder_block -> total_size = remainder_size;
+      remainder_block -> magic = HEADER_MAGIC;
       remainder_block -> requested_size = 0;
       remainder_block -> is_free = true;
 
       block_footer *remainder_footer = (block_footer *)((unsigned char *)block + original_block_size - footer_span);
       remainder_footer -> total_size = remainder_size;
+      remainder_footer -> magic = FOOTER_MAGIC;
    }
+   block -> magic = HEADER_MAGIC;
 
    block -> is_free = false;
    block -> requested_size = requested_size;
@@ -290,6 +301,7 @@ static void coalesce_next(struct region *current, block_header *block, size_t fo
 
    block_footer *footer = (block_footer *)((unsigned char *)block + block -> total_size -footer_span);
    footer -> total_size = block -> total_size;
+   footer -> magic = FOOTER_MAGIC;
 }
 
 static void coalesce_previous(struct region *current, block_header *block, size_t first_offset, size_t footer_span){
@@ -336,6 +348,7 @@ static void coalesce_previous(struct region *current, block_header *block, size_
 
    block_footer *footer = (block_footer *)(region_start + previous_offset + merged_size - footer_span);
    footer -> total_size = merged_size;
+   footer -> magic = FOOTER_MAGIC;
 }
 
 static block_header *find_block(void *ptr, struct region **owner_out){
@@ -368,6 +381,9 @@ static block_header *find_block(void *ptr, struct region **owner_out){
          }
 
          block_header *block = (block_header *)((unsigned char *)current + offset);
+         if(block -> magic != HEADER_MAGIC){
+            abort();
+         }
 
          if(block -> total_size == 0 || block -> total_size > current -> byte_count - offset){
             abort();
@@ -503,6 +519,9 @@ int my_heap_check(void){
          }
 
          block_header *block = (block_header *)((unsigned char *)current + offset);
+         if (block -> magic != HEADER_MAGIC){
+            return 0;
+         }
 
          if(block -> total_size == 0 || block -> total_size > remaining){
             return 0;
@@ -514,7 +533,7 @@ int my_heap_check(void){
 
          block_footer *footer = (block_footer *)((unsigned char *)block + block -> total_size - footer_span);
 
-         if(footer -> total_size != block -> total_size){
+         if(footer -> magic != FOOTER_MAGIC || footer -> total_size != block -> total_size){
             return 0;
          }
 

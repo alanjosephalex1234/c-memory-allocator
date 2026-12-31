@@ -218,6 +218,32 @@ int main(void)
     expect_abort(interior_pointer_case);
     expect_abort(foreign_pointer_case);
 
+    size_t large_size = 128U * 1024U;
+
+    unsigned char *large_a = my_malloc(large_size);
+    unsigned char *large_b = my_malloc(large_size);
+    unsigned char *small = my_malloc(32);
+
+    assert(large_a != NULL);
+    assert(large_b != NULL);
+    assert(small != NULL);
+    assert(my_heap_check());
+
+    large_a[0] = 0xA1;
+    large_a[large_size - 1] = 0xA2;
+    large_b[0] = 0xB1;
+    large_b[large_size - 1] = 0xB2;
+
+    assert(large_a[0] == 0xA1);
+    assert(large_a[large_size - 1] == 0xA2);
+    assert(large_b[0] == 0xB1);
+    assert(large_b[large_size - 1] == 0xB2);
+
+    my_free(small);
+    my_free(large_b);
+    my_free(large_a);
+    assert(my_heap_check());
+
     assert(my_heap_check());
     my_destroy();
     assert(my_heap_check());
