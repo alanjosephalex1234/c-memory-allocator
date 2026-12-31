@@ -244,9 +244,31 @@ int main(void)
     my_free(large_a);
     assert(my_heap_check());
 
+    void *a = my_malloc(1024);
+    void *b = my_malloc(1024);
+    void *c = my_malloc(1024);
+
+    assert(a != NULL && b != NULL && c != NULL);
+    size_t region_count_before = my_active_region_count();
+
+    my_free(a);
+    my_free(c);
+    my_free(b);
+    assert(my_heap_check());
+
+    void *combined = my_malloc(3 * 1024);
+    assert(combined == a);
+    assert(my_active_region_count() == region_count_before);
+
+    my_free(combined);
+    assert(my_heap_check());
+
     assert(my_heap_check());
     my_destroy();
     assert(my_heap_check());
+
+    assert(my_active_region_count() == 0);
+    assert(my_active_mapped_bytes() == 0);
 
     return 0;
 }

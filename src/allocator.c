@@ -30,6 +30,16 @@ struct region{
 };
 
 static struct region *regions = NULL;
+static size_t active_region_count = 0;
+static size_t active_mapped_bytes = 0;
+
+size_t my_active_region_count(void){
+   return active_region_count;
+}
+
+size_t my_active_mapped_bytes(void){
+   return active_mapped_bytes;
+}
 
 static bool align_up(size_t byte_count, size_t alignment, size_t *rounded_result){
    if(alignment == 0 || rounded_result == NULL){
@@ -125,6 +135,10 @@ static struct region *map_region(size_t requested_payload){
       return NULL;
    }
 
+   if(active_region_count == SIZE_MAX || active_mapped_bytes > SIZE_MAX - mapping_size){
+      return NULL;
+   }
+
    void *mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
    if(mapping == MAP_FAILED){
@@ -163,6 +177,8 @@ static struct region *map_region(size_t requested_payload){
 
    new_region -> next_region = regions;
    regions = new_region;
+   active_region_count++;
+   active_mapped_bytes += mapping_size;
    return new_region;
 }
 
@@ -482,11 +498,18 @@ void my_destroy(void){
       struct region *next_region = current -> next_region;
       size_t byte_count = current -> byte_count;
 
+      if(active_region_count == 0 || active_mapped_bytes < byte_count){
+         abort();
+      }
+
       regions = next_region;
 
       if(munmap(current, byte_count) != 0){
          abort();
       }
+
+      active_region_count--;
+      active_mapped_bytes -= byte_count;
    }
 }
 
@@ -499,7 +522,17 @@ int my_heap_check(void){
       return 0;
    }
 
+   size_t region_count = 0;
+   size_t mapped_bytes = 0;
+
    for(struct region *current = regions; current != NULL; current = current -> next_region){
+      if(region_count == SIZE_MAX || mapped_bytes > SIZE_MAX - current->byte_count){
+         return 0;
+      }
+
+      region_count++;
+      mapped_bytes += current->byte_count;
+
       if(current -> byte_count < first_offset){
          return 0;
       }
@@ -564,6 +597,8 @@ int my_heap_check(void){
       }
    }
    
-   
+   if(region_count != active_region_count || mapped_bytes != active_mapped_bytes){
+      return 0;
+   }
    return 1;
 }
